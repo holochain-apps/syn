@@ -303,6 +303,11 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
   private _releaseLock: (() => void) | undefined;
   private _lockWait: AbortController | undefined;
   private _syncLimiters = new Map<string, CoalescingLimiter>();
+  // Commits this follower asked the owner for, by request id
+  private _ownerCommits = new Map<
+    string,
+    { meta: unknown; resolve: () => void; reject: (error: Error) => void }
+  >();
   // Changes made in the current tick, sent together in one ChangeNotice
   private _outgoing:
     | { state: Uint8Array[]; ephemeral: Uint8Array[] }
@@ -1386,13 +1391,16 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     }
   }
 
-  private postToWindows(message: { type: WindowMessage['type']; to?: string } & { [key: string]: unknown }) {
-    if (!this._channel) return;
+  // Returns the error when the message could not be posted
+  private postToWindows(message: { type: WindowMessage['type']; to?: string } & { [key: string]: unknown }): unknown {
+    if (!this._channel) return undefined;
     try {
       this._channel.postMessage({ ...message, from: this._windowId });
     } catch (error) {
       console.warn('syn: could not reach the other windows:', error);
+      return error;
     }
+    return undefined;
   }
 
   private windowTick() {
@@ -1457,10 +1465,62 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       case 'commit':
         this.handleNewCommit(message.record as Record);
         break;
-      case 'commit-request':
-        if (this._role === 'owner') this._commitChanges();
+      case 'commit-request': {
+        if (this._role !== 'owner') break;
+        const to = message.from;
+        const id = message.id;
+        this.commitChanges(message.meta).then(
+          () => this.postToWindows({ type: 'commit-done', to, id }),
+          error =>
+            this.postToWindows({
+              type: 'commit-done',
+              to,
+              id,
+              error: (error as Error)?.message ?? String(error),
+            })
+        );
+        break;
+      }
+      case 'commit-done': {
+        const pending = this._ownerCommits.get(message.id);
+        if (!pending) break;
+        this._ownerCommits.delete(message.id);
+        if (message.error !== undefined) {
+          pending.reject(new Error(message.error));
+        } else {
+          pending.resolve();
+        }
+        break;
+      }
+      case 'owner':
+        // The previous owner may have gone before answering
+        for (const [id, { meta }] of this._ownerCommits) {
+          this.postToWindows({ type: 'commit-request', id, meta });
+        }
         break;
     }
+  }
+
+  // Two windows committing for one agent would fork the workspace: a
+  // follower has the owner commit, and resolves once that commit is done
+  private requestOwnerCommit(meta?: unknown): Promise<undefined> {
+    if (this._left) return Promise.resolve(undefined);
+    // Our latest changes must reach the owner before the request does
+    this.flushChanges();
+    const id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    return new Promise((resolve, reject) => {
+      this._ownerCommits.set(id, {
+        meta,
+        resolve: () => resolve(undefined),
+        reject,
+      });
+      // e.g. a meta that structured clone can't copy
+      const error = this.postToWindows({ type: 'commit-request', id, meta });
+      if (error !== undefined) {
+        this._ownerCommits.delete(id);
+        reject(error);
+      }
+    });
   }
 
   // Sync with one window of this agent, or with all of them
@@ -1510,6 +1570,14 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     this._role = 'owner';
     this._lockWait = undefined;
     this._viewStableSince = Date.now();
+    this.postToWindows({ type: 'owner' });
+
+    // Commits we asked the previous owner for and that it did not confirm
+    const unanswered = [...this._ownerCommits.values()];
+    this._ownerCommits.clear();
+    for (const { meta, resolve, reject } of unanswered) {
+      this.commitChanges(meta).then(resolve, reject);
+    }
 
     const others: AgentPubKey[] = [];
     this._participants.update(p => {
@@ -1558,6 +1626,10 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     this._lockWait = undefined;
     for (const limiter of this._syncLimiters.values()) limiter.cancel();
     this._syncLimiters.clear();
+    for (const { reject } of this._ownerCommits.values()) {
+      reject(new Error('syn: left the session before the commit was done'));
+    }
+    this._ownerCommits.clear();
     this._localWindows.clear();
     this._releaseLock?.();
     this._releaseLock = undefined;
@@ -1576,11 +1648,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
   // Public commitChanges: waits for any pending commit and issues a commit
   // afterwards.
   async commitChanges(meta?: any) {
-    if (this._role !== 'owner') {
-      // Two windows committing for one agent would fork the workspace
-      this.postToWindows({ type: 'commit-request' });
-      return undefined;
-    }
+    if (this._role !== 'owner') return this.requestOwnerCommit(meta);
     this._commitsInFlight += 1;
     const run = this._commitQueue.then(() =>
       this.commitChangesWithRetry(meta)

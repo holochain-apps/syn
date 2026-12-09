@@ -119,6 +119,10 @@ class Net {
   participants: AgentPubKey[] = [];
   sent: Record<string, number> = {};
   latencyMs = 5;
+  /** Windows that tried to commit, with their text at that moment */
+  commits: Array<{ win: FakeWindow; text: string }> = [];
+  /** Whether a window's commit attempt hangs instead of failing */
+  hangCommits = new Set<FakeWindow>();
   /** Signals stop flowing past this many, so a storm cannot hang the test */
   cap = 20000;
   total = 0;
@@ -191,6 +195,8 @@ class FakeWindow {
         return net.participants.map(target => ({ target }));
       },
       async createCommit() {
+        net.commits.push({ win, text: win.text() });
+        if (net.hangCommits.has(win)) await new Promise(() => {});
         throw new Error('this harness has no commits');
       },
     };
@@ -401,3 +407,42 @@ test('changes made in one tick travel in one notice, and an empty change sends n
   await waitUntil(() => b.text() === a.text() && b.text().length === 7, 'peer has both');
   assert.equal((world.net.sent.ChangeNotice ?? 0) - before, 1);
 });
+
+test('a follower commits through the owner and waits for the result', async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  const a1 = await world.open(alice, origin);
+  const a2 = await world.open(alice, origin);
+  await sleep(200);
+
+  a2.type('f');
+  // The harness rejects every commit: the error proves the follower
+  // waited for the owner's attempt
+  const error = await a2.session.commitChanges().catch(e => e);
+  assert.match(String(error), /no commits/);
+  assert.equal(world.net.commits.length, 1);
+  assert.equal(world.net.commits[0].win, a1);
+  assert.equal(world.net.commits[0].text, 'fbase ');
+}, 20000);
+
+test("a follower's pending commit moves to the new owner", async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  const a1 = await world.open(alice, origin);
+  const a2 = await world.open(alice, origin);
+  await sleep(200);
+
+  world.net.hangCommits.add(a1);
+  a2.type('f');
+  const commit = a2.session.commitChanges().catch(e => e);
+  await waitUntil(() => world.net.commits.length === 1, 'owner started the commit');
+  origin.crash(a1);
+
+  const error = await commit;
+  assert.match(String(error), /no commits/);
+  assert.isTrue(a2.session.isOwner);
+  assert.equal(world.net.commits.length, 2);
+  assert.equal(world.net.commits[1].win, a2);
+}, 20000);

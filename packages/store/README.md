@@ -215,7 +215,7 @@ workspace and the agent. The other windows are followers:
   other windows, and it receives the changes of the peers directly.
 - A follower does not answer sync requests, send heartbeats, commit or
   leave the session. `commitChanges()` in a follower asks the owner to
-  commit.
+  commit and resolves when that commit is done.
 - The windows keep each other current over a `BroadcastChannel`.
 - When the owner window leaves or closes, a follower becomes the owner.
 

@@ -81,7 +81,12 @@ export type WindowMessage = { from: string; to?: string } & (
       ephemeralSyncMessage?: Uint8Array;
     }
   | { type: 'commit'; record: unknown }
-  | { type: 'commit-request' }
+  /** A follower asks the owner to commit on its behalf */
+  | { type: 'commit-request'; id: string; meta?: unknown }
+  /** The owner's answer to the commit-request `id` */
+  | { type: 'commit-done'; id: string; error?: string }
+  /** Sent by a window that just became the owner */
+  | { type: 'owner' }
 );
 
 /**
