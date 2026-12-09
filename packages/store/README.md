@@ -200,6 +200,36 @@ const sessionStore = await workspaceStore.joinSession({
 
 Within a session, participants derive a **leadership rank** from the participant list — all of them computing it the same way — and rank 0 does the committing, so the workspace doesn't fill with one redundant entry per participant. Higher ranks take over in staggered windows if changes stay uncommitted, which covers the leader disappearing mid-session. Merge commits are exempt: they are derived entirely from the tips being merged, so two agents merging the same tips produce byte-identical entries that the DHT deduplicates.
 
+## Several windows of one agent
+
+One agent can have the same workspace open in several windows of one
+origin: two browser tabs, or in Moss the tool's own tab and an asset view
+embedded in another tool. Every window receives every signal addressed to
+the agent, but peers keep one sync state per agent.
+
+syn lets exactly one window, the owner, speak the peer protocol for the
+agent. The owner is the window that holds a Web Lock named after the
+workspace and the agent. The other windows are followers:
+
+- A follower stays editable. It sends its changes to the peers and to the
+  other windows, and it receives the changes of the peers directly.
+- A follower does not answer sync requests, send heartbeats, commit or
+  leave the session. `commitChanges()` in a follower asks the owner to
+  commit.
+- The windows keep each other current over a `BroadcastChannel`.
+- When the owner window leaves or closes, a follower becomes the owner.
+
+`session.isOwner` tells which role a window has. Coordination needs
+`navigator.locks` and `BroadcastChannel` in a storage partition that the
+windows share. Without them every window runs a full session, and the
+`syncRateLimit` configuration (default: a burst of 4 sync messages per
+peer, then one per 250 ms) bounds the traffic. Set
+`windowCoordination: false` in the session configuration to turn
+coordination off.
+
+All windows of an agent write the same key in the ephemeral state, so a
+grammar that stores a cursor per agent shows one cursor for all of them.
+
 ## Migration notes (0.700.0 → 0.700.1)
 
 Dependency bump only; no syn API change. `@holochain-open-dev/profiles`

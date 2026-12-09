@@ -28,6 +28,33 @@ import {
   rebuildConsistent,
   stripParked,
 } from './automerge-safe.js';
+import {
+  CoalescingLimiter,
+  WindowChannelLike,
+  WindowCoordination,
+  WindowMessage,
+  defaultWindowCoordination,
+  tryAcquireLock,
+} from './window-coordination.js';
+
+// A window of this agent that stays silent for this many heartbeat
+// intervals is forgotten
+const WINDOW_TIMEOUT_HEARTBEATS = 5;
+
+type SyncStates = { state: Automerge.SyncState; ephemeral: Automerge.SyncState };
+
+const freshSyncStates = (): SyncStates => ({
+  state: Automerge.initSyncState(),
+  ephemeral: Automerge.initSyncState(),
+});
+
+interface WindowSetup {
+  coordination: WindowCoordination | undefined;
+  /** Names both the lock and the channel */
+  name: string;
+  /** Releases the lock; undefined when another window holds it */
+  release: (() => void) | undefined;
+}
 
 // Bounds for the buffer of remote changes whose dependencies haven't
 // arrived yet (see _pendingRemoteChanges). Expired or overflowing entries
@@ -262,6 +289,32 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
   // ignores their lingering session links until the link delete propagates
   private _recentlyLeft: Map<string, number> = new Map();
 
+  // Windows of the same agent on this workspace (see
+  // window-coordination.ts). The owner speaks the peer protocol; followers
+  // edit, broadcast their changes and keep up with the owner locally.
+  private _role: 'owner' | 'follower' = 'owner';
+  private readonly _windowId =
+    Math.random().toString(36).slice(2) + Date.now().toString(36);
+  private _channel: WindowChannelLike | undefined;
+  private _localWindows = new Map<
+    string,
+    { lastSeen: number; syncStates: SyncStates }
+  >();
+  private _releaseLock: (() => void) | undefined;
+  private _lockWait: AbortController | undefined;
+  private _syncLimiters = new Map<string, CoalescingLimiter>();
+  // Changes made in the current tick, sent together in one ChangeNotice
+  private _outgoing:
+    | { state: Uint8Array[]; ephemeral: Uint8Array[] }
+    | undefined;
+
+  /** Whether this window speaks the peer protocol for the agent. False in
+   *  a window that joined while another window of the same agent already
+   *  had the workspace open. */
+  get isOwner(): boolean {
+    return this._role === 'owner';
+  }
+
   get myPubKey() {
     return this.synClient.client.myPubKey;
   }
@@ -277,7 +330,8 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     currentState: Automerge.Doc<S>,
     currentTip: EntryRecord<Commit> | undefined,
     sessionStatus: SessionStatus = { code: 'ok', lastSave: currentTip ? new Date(currentTip.action.header.timestamp).toISOString() : '' },
-    initialParticipants: Array<AgentPubKey>
+    initialParticipants: Array<AgentPubKey>,
+    windows: WindowSetup
   ) {
     this._sessionStatus.set(sessionStatus);
     if (config.newPeersDiscoveryInterval >= config.outOfSessionTimeout) {
@@ -318,167 +372,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         }
 
         if (message.payload.type === 'NewCommit') {
-          const currentTip = get(this._currentTip);
-          const newCommit = new EntryRecord<Commit>(message.payload.new_commit);
-          const author =
-            message.payload.new_commit.signed_action.hashed.content.header
-              .author;
-
-          // An identical entry authored concurrently by another agent (e.g.
-          // two leaders racing the same deterministic merge) carries the
-          // same content: no merging or syncing needed. Keep the canonical
-          // (lowest base64) action as our tip so all agents converge on it.
-          if (
-            currentTip &&
-            encodeHashToBase64(newCommit.entryHash) ===
-              encodeHashToBase64(currentTip.entryHash)
-          ) {
-            if (
-              encodeHashToBase64(newCommit.actionHash) <
-              encodeHashToBase64(currentTip.actionHash)
-            ) {
-              this._currentTip.set(newCommit);
-            }
-            return;
-          }
-
-          // Apply the commit's payload to our local document. The
-          // notification carries the data itself, so we converge even when
-          // its author is no longer reachable for an interactive sync.
-          const payload: CommitState = newCommit.entry.state;
-
-          let commitHeads: Automerge.Heads;
-          try {
-            const state = get(this._state);
-            if (payload.kind === 'delta') {
-              commitHeads = payload.heads;
-              // Skip application when our document already contains the
-              // delta's changes (the common case: they arrived through
-              // ChangeNotice signals before the commit did)
-              if (!this.headsInHistory(state, commitHeads)) {
-                // Apply on a clone outside the store update so a mid-apply
-                // throw can't freeze the live document, then rebuild
-                // through save/load (automerge#1327, see mergeRebuilt)
-                const actor = Automerge.getActorId(state);
-                const applied = Automerge.loadIncremental(
-                  Automerge.clone(state, actor),
-                  payload.data
-                );
-                const next = Automerge.load(Automerge.save(applied), {
-                  actor,
-                }) as Automerge.Doc<S>;
-                // the clone+loadIncremental intermediate is superseded by
-                // the round-tripped doc; wasm docs are never GC-reclaimed
-                freeDoc(applied);
-                if (!this.headsInHistory(next, commitHeads)) {
-                  // The delta references history we don't have. Don't adopt
-                  // the tip; converge through an interactive sync with the
-                  // author and through reconstruction from the locally
-                  // integrated DHT store as gossip delivers the chain.
-                  this.requestSync(author);
-                  this.workspaceStore.documentStore
-                    .resolveCommitState(newCommit)
-                    .then(doc => {
-                      if (this._left) return;
-                      const current = get(this._state);
-                      this._state.set(
-                        this.mergeRebuilt(
-                          Automerge.clone(
-                            current,
-                            Automerge.getActorId(current)
-                          ),
-                          doc as Automerge.Doc<S>
-                        )
-                      );
-                      freeDoc(doc as Automerge.Doc<S>);
-                      freeDocLater(current);
-                      this.drainPendingRemoteChanges();
-                      void this.updateSyncStatus();
-                    })
-                    .catch(() => {
-                      // Part of the chain hasn't gossiped to us yet; the
-                      // sync path converges us in the meantime
-                    });
-                  void this.updateSyncStatus();
-                  return;
-                }
-                let adopted = next;
-                if (hasParkedChanges(next)) {
-                  adopted = stripParked(next);
-                  freeDoc(next);
-                }
-                this._state.set(adopted);
-                // the old live handle is superseded; release it after the
-                // grace window so in-flight async readers finish first
-                freeDocLater(state);
-                this.drainPendingRemoteChanges();
-              }
-            } else {
-              const commitState = Automerge.load(
-                payload.data
-              ) as Automerge.Doc<S>;
-              commitHeads = Automerge.getHeads(commitState);
-              try {
-                // Skip the merge when our document already contains the
-                // commit's changes
-                if (!this.headsInHistory(state, commitHeads)) {
-                  // Merge a clone outside the store update: Automerge.merge
-                  // consumes its target, so a failure mid-merge must not
-                  // leave the live document frozen
-                  const next = this.mergeRebuilt(
-                    Automerge.clone(state, Automerge.getActorId(state)),
-                    commitState
-                  );
-                  this._state.set(next);
-                  freeDocLater(state);
-                  this.drainPendingRemoteChanges();
-                }
-              } finally {
-                // Released on BOTH paths: the already-in-history skip is
-                // the common case (ChangeNotice delivers the changes before
-                // the commit notice), and leaking here costs one full doc
-                // per snapshot commit per participant
-                freeDoc(commitState);
-              }
-            }
-          } catch (error) {
-            // Don't adopt a tip whose content we couldn't absorb: our next
-            // commit would silently drop that content from the history.
-            // Leaving our tip alone forks the workspace instead, and the
-            // merge path resolves the fork; meanwhile try to converge
-            // through an interactive sync.
-            console.error('Failed to merge state from incoming commit:', error);
-            this.requestSync(author);
-            return;
-          }
-
-          if (
-            currentTip &&
-            !newCommit.entry.previous_commit_hashes.find(
-              previous_commit =>
-                previous_commit.toString() === currentTip.actionHash.toString()
-            )
-          ) {
-            // The commit doesn't descend from our tip: we and its author
-            // were committing against different parents. Request a sync so
-            // that the author also learns about our changes, and back our
-            // own commits off by a jittered window so a retry doesn't
-            // collide again.
-            this.requestSync(author);
-            this._backoffUntil =
-              Date.now() +
-              Math.random() *
-                (this.config.commitStrategy.CommitEveryNMs ?? 10000);
-          }
-
-          this._currentTip.set(newCommit);
-          this._tipHeads = commitHeads;
-          this._tipDepth = payload.kind === 'delta' ? payload.depth : 0;
-          // Refresh the save point and clear the divergence clock if the
-          // commit covered our local changes; otherwise the clock keeps
-          // running so a non-leader can still take over committing what
-          // the leader is missing
-          void this.updateSyncStatus();
+          this.handleNewCommit(message.payload.new_commit);
           return;
         }
 
@@ -579,7 +473,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
           .map(([p, _]) => p)
           .filter(p => encodeHashToBase64(p) !== encodeHashToBase64(this.myPubKey));
 
-        if (p.size > 0) {
+        if (this._role === 'owner' && onlineParticipants.length > 0) {
           this.synClient.sendMessage(onlineParticipants, {
             workspace_hash: workspaceHash,
             payload: {
@@ -603,7 +497,11 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       // once the view has been stable for the settling window, and outside
       // the collision backoff window.
       this.trackViewStability();
-      if (!this.viewIsStable() || Date.now() < this._backoffUntil) {
+      if (
+        this._role !== 'owner' ||
+        !this.viewIsStable() ||
+        Date.now() < this._backoffUntil
+      ) {
         await this.updateSyncStatus();
         return;
       }
@@ -662,6 +560,8 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
 
     this._ephemeral = writable(eph);
 
+    this.setupWindows(windows);
+
     for (const p of initialParticipants) {
       this.requestSync(p);
     }
@@ -672,10 +572,26 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     onLeave: () => void,
     config: SynConfig
   ): Promise<SessionStore<S, E>> {
-    const participants =
-      await workspaceStore.documentStore.synStore.client.joinWorkspaceSession(
+    const synClient = workspaceStore.documentStore.synStore.client;
+    const coordination =
+      config.windowCoordination === false
+        ? undefined
+        : config.windowCoordination ?? defaultWindowCoordination();
+    const windows: WindowSetup = {
+      coordination,
+      name: `syn-session:${encodeHashToBase64(
         workspaceStore.workspaceHash
-      );
+      )}:${encodeHashToBase64(synClient.client.myPubKey)}`,
+      release: undefined,
+    };
+    if (coordination) {
+      windows.release = await tryAcquireLock(coordination.locks, windows.name);
+    }
+
+    // Idempotent: a follower window finds the agent's session link in place
+    const participants = await synClient.joinWorkspaceSession(
+      workspaceStore.workspaceHash
+    );
 
     const currentTip = await toPromise(workspaceStore.tip);
     // The session's live document must be a real Automerge doc; resolve it
@@ -703,7 +619,8 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       currentState,
       currentTip,
       sessionStatus,
-      participants
+      participants,
+      windows
     );
   }
 
@@ -885,6 +802,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     if (
       this.config.commitStrategy.CommitEveryNDeltas &&
       this.deltaCount > this.config.commitStrategy.CommitEveryNDeltas &&
+      this._role === 'owner' &&
       this.amILeader() &&
       this.viewIsStable() &&
       Date.now() >= this._backoffUntil &&
@@ -895,11 +813,6 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     } else if (stateChanges.length > 0) {
       this._sessionStatus.set({ code: 'syncing', lastSave: get(this.sessionStatus).lastSave });
     }
-
-    const participantsArray = Array.from(get(this._participants).keys()) as AgentPubKey[];
-    const otherParticipants = participantsArray.filter(
-      p => encodeHashToBase64(p) !== encodeHashToBase64(this.myPubKey)
-    );
 
     // Set me to active
     this._participants.update(p => {
@@ -914,17 +827,44 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         return p;
     });
 
-    this.workspaceStore.documentStore.synStore.client.sendMessage(
-      otherParticipants,
-      {
+    if (stateChanges.length === 0 && ephemeralChanges.length === 0) return;
+
+    // One editor action is often several change() calls in a row (the text,
+    // then the selection): they leave together at the end of the tick
+    if (!this._outgoing) {
+      this._outgoing = { state: [], ephemeral: [] };
+      queueMicrotask(() => this.flushChanges());
+    }
+    this._outgoing.state.push(...stateChanges);
+    this._outgoing.ephemeral.push(...ephemeralChanges);
+  }
+
+  private flushChanges() {
+    const outgoing = this._outgoing;
+    this._outgoing = undefined;
+    if (!outgoing || this._left) return;
+
+    const otherParticipants = (
+      Array.from(get(this._participants).keys()) as AgentPubKey[]
+    ).filter(p => !isEqual(p, this.myPubKey));
+
+    if (otherParticipants.length > 0) {
+      this.synClient.sendMessage(otherParticipants, {
         workspace_hash: this.workspaceStore.workspaceHash,
         payload: {
           type: 'ChangeNotice',
-          state_changes: stateChanges.map(c => encode(c) as any),
-          ephemeral_changes: ephemeralChanges.map(c => encode(c) as any),
+          state_changes: outgoing.state.map(c => encode(c) as any),
+          ephemeral_changes: outgoing.ephemeral.map(c => encode(c) as any),
         },
-      }
-    );
+      });
+    }
+    // Peers never send an agent its own signals back: the other windows of
+    // this agent hear about the change here
+    this.postToWindows({
+      type: 'change',
+      stateChanges: outgoing.state,
+      ephemeralChanges: outgoing.ephemeral,
+    });
   }
 
   private handleChangeNotice(
@@ -1031,7 +971,37 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     this.applyRemoteStateChanges([]);
   }
 
+  /**
+   * Starts or continues a sync exchange. With a peer when this window owns
+   * the session; with the other windows of this agent when it does not, or
+   * when `participant` is this agent (the owner then closes any gap with
+   * the peers). Rate limited per target.
+   */
   requestSync(participant: AgentPubKey) {
+    if (this._left) return;
+    if (this._role !== 'owner' || isEqual(participant, this.myPubKey)) {
+      this.requestWindowSync();
+      return;
+    }
+    this.limited('agent:' + encodeHashToBase64(participant), () =>
+      this.sendSync(participant)
+    );
+  }
+
+  private limited(key: string, run: () => void) {
+    let limiter = this._syncLimiters.get(key);
+    if (!limiter) {
+      const { burst, intervalMs } = this.config.syncRateLimit;
+      limiter = new CoalescingLimiter(burst, intervalMs, run);
+      this._syncLimiters.set(key, limiter);
+    }
+    limiter.request();
+  }
+
+  private sendSync(participant: AgentPubKey) {
+    // A follower takes no part in the peer protocol; a limiter may fire
+    // after the role or the session changed
+    if (this._left || this._role !== 'owner') return;
     const participantEntry = get(this._participants).get(participant);
     if (!participantEntry) return;
     const syncStates = participantEntry.syncStates;
@@ -1095,9 +1065,42 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     syncMessage: Uint8Array | undefined,
     ephemeralSyncMessage: Uint8Array | undefined
   ) {
+    // Every window of an agent receives the agent's signals, but the peer
+    // keeps one sync state per agent: only the owner may answer
+    if (this._role !== 'owner') return;
     const participantInfo = get(this._participants).get(from);
     if (!participantInfo) return;
 
+    const stateAdvanced = this.receiveSync(
+      participantInfo.syncStates,
+      syncMessage,
+      ephemeralSyncMessage
+    );
+
+    this._participants.update(p => {
+      p.set(from, participantInfo);
+      return p;
+    });
+
+    // A sync response may have delivered the dependencies buffered
+    // ChangeNotice changes were waiting on
+    if (stateAdvanced) {
+      this.drainPendingRemoteChanges();
+      // The other windows of this agent did not see this exchange
+      this.requestWindowSync();
+    }
+
+    this.requestSync(from);
+  }
+
+  // Applies one incoming message of a sync exchange to the live documents
+  // and to the exchange's sync states. Returns whether the state document
+  // gained changes.
+  private receiveSync(
+    syncStates: SyncStates,
+    syncMessage: Uint8Array | undefined,
+    ephemeralSyncMessage: Uint8Array | undefined
+  ): boolean {
     let stateAdvanced = false;
     if (syncMessage) {
       const state = get(this._state);
@@ -1108,7 +1111,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         const [nextDoc, nextSyncState, _message] =
           Automerge.receiveSyncMessage(
             state,
-            participantInfo.syncStates.state,
+            syncStates.state,
             syncMessage
           );
         // Defensive: the sync protocol shouldn't deliver changes with
@@ -1120,7 +1123,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         // grace window, since an async reader may still hold a proxy of it.
         next = hasParkedChanges(nextDoc) ? stripParked(nextDoc) : nextDoc;
         const changes = Automerge.getChanges(state, next);
-        participantInfo.syncStates.state = nextSyncState;
+        syncStates.state = nextSyncState;
         this._state.set(next);
         if (next !== nextDoc) freeDocLater(nextDoc);
         this.deltaCount += changes.length;
@@ -1139,7 +1142,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
           error
         );
         if (next !== undefined) this._state.set(next);
-        participantInfo.syncStates.state = Automerge.initSyncState();
+        syncStates.state = Automerge.initSyncState();
         this._sessionStatus.set({
           code: 'syncing',
           lastSave: get(this.sessionStatus).lastSave,
@@ -1154,10 +1157,10 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         const [nextDoc, nextSyncState, _message] =
           Automerge.receiveSyncMessage(
             ephemeral,
-            participantInfo.syncStates.ephemeral,
+            syncStates.ephemeral,
             ephemeralSyncMessage
           );
-        participantInfo.syncStates.ephemeral = nextSyncState;
+        syncStates.ephemeral = nextSyncState;
         // see the state branch above for the grace-window release
         next = hasParkedChanges(nextDoc) ? stripParked(nextDoc) : nextDoc;
         this._ephemeral.set(next);
@@ -1168,20 +1171,396 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
           error
         );
         if (next !== undefined) this._ephemeral.set(next);
-        participantInfo.syncStates.ephemeral = Automerge.initSyncState();
+        syncStates.ephemeral = Automerge.initSyncState();
       }
     }
 
+    return stateAdvanced;
+  }
+
+  // A commit made by a peer, or by another window of this agent
+  private handleNewCommit(record: Record) {
+    const currentTip = get(this._currentTip);
+    const newCommit = new EntryRecord<Commit>(record);
+    const author =
+      record.signed_action.hashed.content.header
+        .author;
+
+    // An identical entry authored concurrently by another agent (e.g.
+    // two leaders racing the same deterministic merge) carries the
+    // same content: no merging or syncing needed. Keep the canonical
+    // (lowest base64) action as our tip so all agents converge on it.
+    if (
+      currentTip &&
+      encodeHashToBase64(newCommit.entryHash) ===
+        encodeHashToBase64(currentTip.entryHash)
+    ) {
+      if (
+        encodeHashToBase64(newCommit.actionHash) <
+        encodeHashToBase64(currentTip.actionHash)
+      ) {
+        this._currentTip.set(newCommit);
+      }
+      return;
+    }
+
+    // Apply the commit's payload to our local document. The
+    // notification carries the data itself, so we converge even when
+    // its author is no longer reachable for an interactive sync.
+    const payload: CommitState = newCommit.entry.state;
+
+    let commitHeads: Automerge.Heads;
+    try {
+      const state = get(this._state);
+      if (payload.kind === 'delta') {
+        commitHeads = payload.heads;
+        // Skip application when our document already contains the
+        // delta's changes (the common case: they arrived through
+        // ChangeNotice signals before the commit did)
+        if (!this.headsInHistory(state, commitHeads)) {
+          // Apply on a clone outside the store update so a mid-apply
+          // throw can't freeze the live document, then rebuild
+          // through save/load (automerge#1327, see mergeRebuilt)
+          const actor = Automerge.getActorId(state);
+          const applied = Automerge.loadIncremental(
+            Automerge.clone(state, actor),
+            payload.data
+          );
+          const next = Automerge.load(Automerge.save(applied), {
+            actor,
+          }) as Automerge.Doc<S>;
+          // the clone+loadIncremental intermediate is superseded by
+          // the round-tripped doc; wasm docs are never GC-reclaimed
+          freeDoc(applied);
+          if (!this.headsInHistory(next, commitHeads)) {
+            // The delta references history we don't have. Don't adopt
+            // the tip; converge through an interactive sync with the
+            // author and through reconstruction from the locally
+            // integrated DHT store as gossip delivers the chain.
+            this.requestSync(author);
+            this.workspaceStore.documentStore
+              .resolveCommitState(newCommit)
+              .then(doc => {
+                if (this._left) return;
+                const current = get(this._state);
+                this._state.set(
+                  this.mergeRebuilt(
+                    Automerge.clone(
+                      current,
+                      Automerge.getActorId(current)
+                    ),
+                    doc as Automerge.Doc<S>
+                  )
+                );
+                freeDoc(doc as Automerge.Doc<S>);
+                freeDocLater(current);
+                this.drainPendingRemoteChanges();
+                void this.updateSyncStatus();
+              })
+              .catch(() => {
+                // Part of the chain hasn't gossiped to us yet; the
+                // sync path converges us in the meantime
+              });
+            void this.updateSyncStatus();
+            return;
+          }
+          let adopted = next;
+          if (hasParkedChanges(next)) {
+            adopted = stripParked(next);
+            freeDoc(next);
+          }
+          this._state.set(adopted);
+          // the old live handle is superseded; release it after the
+          // grace window so in-flight async readers finish first
+          freeDocLater(state);
+          this.drainPendingRemoteChanges();
+        }
+      } else {
+        const commitState = Automerge.load(
+          payload.data
+        ) as Automerge.Doc<S>;
+        commitHeads = Automerge.getHeads(commitState);
+        try {
+          // Skip the merge when our document already contains the
+          // commit's changes
+          if (!this.headsInHistory(state, commitHeads)) {
+            // Merge a clone outside the store update: Automerge.merge
+            // consumes its target, so a failure mid-merge must not
+            // leave the live document frozen
+            const next = this.mergeRebuilt(
+              Automerge.clone(state, Automerge.getActorId(state)),
+              commitState
+            );
+            this._state.set(next);
+            freeDocLater(state);
+            this.drainPendingRemoteChanges();
+          }
+        } finally {
+          // Released on BOTH paths: the already-in-history skip is
+          // the common case (ChangeNotice delivers the changes before
+          // the commit notice), and leaking here costs one full doc
+          // per snapshot commit per participant
+          freeDoc(commitState);
+        }
+      }
+    } catch (error) {
+      // Don't adopt a tip whose content we couldn't absorb: our next
+      // commit would silently drop that content from the history.
+      // Leaving our tip alone forks the workspace instead, and the
+      // merge path resolves the fork; meanwhile try to converge
+      // through an interactive sync.
+      console.error('Failed to merge state from incoming commit:', error);
+      this.requestSync(author);
+      return;
+    }
+
+    if (
+      currentTip &&
+      !newCommit.entry.previous_commit_hashes.find(
+        previous_commit =>
+          previous_commit.toString() === currentTip.actionHash.toString()
+      )
+    ) {
+      // The commit doesn't descend from our tip: we and its author
+      // were committing against different parents. Request a sync so
+      // that the author also learns about our changes, and back our
+      // own commits off by a jittered window so a retry doesn't
+      // collide again.
+      this.requestSync(author);
+      this._backoffUntil =
+        Date.now() +
+        Math.random() *
+          (this.config.commitStrategy.CommitEveryNMs ?? 10000);
+    }
+
+    this._currentTip.set(newCommit);
+    this._tipHeads = commitHeads;
+    this._tipDepth = payload.kind === 'delta' ? payload.depth : 0;
+    // Refresh the save point and clear the divergence clock if the
+    // commit covered our local changes; otherwise the clock keeps
+    // running so a non-leader can still take over committing what
+    // the leader is missing
+    void this.updateSyncStatus();
+  }
+
+  // ---- Windows of the same agent ----
+
+  private setupWindows(windows: WindowSetup) {
+    const { coordination } = windows;
+    if (!coordination) return;
+    this._releaseLock = windows.release;
+    this._role = windows.release ? 'owner' : 'follower';
+
+    const channel = coordination.openChannel(windows.name);
+    this._channel = channel;
+    channel.onmessage = event => {
+      try {
+        this.handleWindowMessage(event.data as WindowMessage);
+      } catch (error) {
+        console.error(
+          'syn: failed to handle a message from another window:',
+          error
+        );
+      }
+    };
+    this.postToWindows({ type: 'hello' });
+    this.intervals.push(
+      setInterval(() => this.windowTick(), this.config.heartbeatInterval)
+    );
+
+    if (this._role === 'follower') {
+      // Granted when the owner window leaves or disappears
+      const wait = new AbortController();
+      this._lockWait = wait;
+      coordination.locks
+        .request(windows.name, { signal: wait.signal }, lock => {
+          if (!lock || this._left) return undefined;
+          return new Promise<void>(release => {
+            this._releaseLock = release;
+            this.becomeOwner();
+          });
+        })
+        .catch(() => {
+          // aborted by leaveSession
+        });
+    }
+  }
+
+  private postToWindows(message: { type: WindowMessage['type']; to?: string } & { [key: string]: unknown }) {
+    if (!this._channel) return;
+    try {
+      this._channel.postMessage({ ...message, from: this._windowId });
+    } catch (error) {
+      console.warn('syn: could not reach the other windows:', error);
+    }
+  }
+
+  private windowTick() {
+    if (this._left) return;
+    this.postToWindows({ type: 'hello' });
+    const deadline =
+      Date.now() - WINDOW_TIMEOUT_HEARTBEATS * this.config.heartbeatInterval;
+    for (const [id, info] of this._localWindows) {
+      if (info.lastSeen < deadline) this.forgetWindow(id);
+    }
+    // The channel is reliable and free: a periodic exchange closes any gap
+    // between the windows, whatever caused it
+    this.requestWindowSync();
+  }
+
+  private forgetWindow(id: string) {
+    this._localWindows.delete(id);
+    this._syncLimiters.get('window:' + id)?.cancel();
+    this._syncLimiters.delete('window:' + id);
+  }
+
+  private handleWindowMessage(message: WindowMessage) {
+    if (this._left || !message || message.from === this._windowId) return;
+    if (message.to !== undefined && message.to !== this._windowId) return;
+
+    if (message.type === 'bye') {
+      this.forgetWindow(message.from);
+      return;
+    }
+
+    const known = this._localWindows.get(message.from);
+    if (known) {
+      known.lastSeen = Date.now();
+    } else {
+      this._localWindows.set(message.from, {
+        lastSeen: Date.now(),
+        syncStates: freshSyncStates(),
+      });
+      this.requestWindowSync(message.from);
+    }
+
+    switch (message.type) {
+      case 'change':
+        // Gaps are closed by a sync with the windows: see requestSync
+        this.handleChangeNotice(
+          this.myPubKey,
+          message.stateChanges,
+          message.ephemeralChanges
+        );
+        break;
+      case 'sync': {
+        const info = this._localWindows.get(message.from)!;
+        const stateAdvanced = this.receiveSync(
+          info.syncStates,
+          message.syncMessage,
+          message.ephemeralSyncMessage
+        );
+        if (stateAdvanced) this.drainPendingRemoteChanges();
+        this.requestWindowSync(message.from);
+        break;
+      }
+      case 'commit':
+        this.handleNewCommit(message.record as Record);
+        break;
+      case 'commit-request':
+        if (this._role === 'owner') this._commitChanges();
+        break;
+    }
+  }
+
+  // Sync with one window of this agent, or with all of them
+  private requestWindowSync(windowId?: string) {
+    if (this._left) return;
+    const ids = windowId ? [windowId] : [...this._localWindows.keys()];
+    for (const id of ids) {
+      this.limited('window:' + id, () => this.sendWindowSync(id));
+    }
+  }
+
+  private sendWindowSync(id: string) {
+    const info = this._localWindows.get(id);
+    if (!info || this._left) return;
+    let syncMessage: Uint8Array | null;
+    let ephemeralSyncMessage: Uint8Array | null;
+    try {
+      [info.syncStates.state, syncMessage] = Automerge.generateSyncMessage(
+        get(this._state),
+        info.syncStates.state
+      );
+      [info.syncStates.ephemeral, ephemeralSyncMessage] =
+        Automerge.generateSyncMessage(
+          get(this._ephemeral),
+          info.syncStates.ephemeral
+        );
+    } catch (error) {
+      console.error('syn: generateSyncMessage failed; skipping sync round:', error);
+      return;
+    }
+    if (syncMessage || ephemeralSyncMessage) {
+      this.postToWindows({
+        type: 'sync',
+        to: id,
+        syncMessage: syncMessage ?? undefined,
+        ephemeralSyncMessage: ephemeralSyncMessage ?? undefined,
+      });
+    }
+  }
+
+  // The owner window left or disappeared and this window now holds the lock
+  private becomeOwner() {
+    if (this._left) {
+      this._releaseLock?.();
+      return;
+    }
+    this._role = 'owner';
+    this._lockWait = undefined;
+    this._viewStableSince = Date.now();
+
+    const others: AgentPubKey[] = [];
     this._participants.update(p => {
-      p.set(from, participantInfo);
+      for (const [agent, info] of Array.from(p.entries()) as [
+        AgentPubKey,
+        SessionParticipant
+      ][]) {
+        if (isEqual(agent, this.myPubKey)) continue;
+        // Never used while following
+        p.set(agent, { ...info, syncStates: freshSyncStates() });
+        others.push(agent);
+      }
       return p;
     });
 
-    // A sync response may have delivered the dependencies buffered
-    // ChangeNotice changes were waiting on
-    if (stateAdvanced) this.drainPendingRemoteChanges();
+    const workspaceHash = this.workspaceStore.workspaceHash;
+    this.synClient
+      .joinWorkspaceSession(workspaceHash)
+      .then(async () => {
+        if (this._left) return;
+        // The peers' sync state for this agent was built against the
+        // previous owner's document. JoinSession makes them start over
+        // (the zome only sends it when the session link was gone).
+        if (others.length > 0) {
+          await this.synClient.sendMessage(others, {
+            workspace_hash: workspaceHash,
+            payload: { type: 'JoinSession' },
+          });
+        }
+        for (const agent of others) this.requestSync(agent);
+      })
+      .catch(error =>
+        console.error('syn: failed to take over the session:', error)
+      );
+  }
 
-    this.requestSync(from);
+  private closeWindows() {
+    this.postToWindows({ type: 'bye' });
+    try {
+      this._channel?.close();
+    } catch (error) {
+      // already closed
+    }
+    this._channel = undefined;
+    this._lockWait?.abort();
+    this._lockWait = undefined;
+    for (const limiter of this._syncLimiters.values()) limiter.cancel();
+    this._syncLimiters.clear();
+    this._localWindows.clear();
+    this._releaseLock?.();
+    this._releaseLock = undefined;
   }
 
   // All commit attempts are funneled through a single promise chain: two
@@ -1197,6 +1576,11 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
   // Public commitChanges: waits for any pending commit and issues a commit
   // afterwards.
   async commitChanges(meta?: any) {
+    if (this._role !== 'owner') {
+      // Two windows committing for one agent would fork the workspace
+      this.postToWindows({ type: 'commit-request' });
+      return undefined;
+    }
     this._commitsInFlight += 1;
     const run = this._commitQueue.then(() =>
       this.commitChangesWithRetry(meta)
@@ -1282,6 +1666,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         },
       }
     );
+    this.postToWindows({ type: 'commit', record: newCommit.record });
   }
 
   // Record `commit` as our save point: every local change up to it has been
@@ -1499,14 +1884,19 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
   async leaveSession(): Promise<void> {
     const participants = get(this.participants).active;
 
-    if (participants.length === 1) {
+    if (this._role === 'owner' && participants.length === 1) {
       await this.commitChanges();
       console.log('Committed changes before leaving session');
     }
+    this.flushChanges();
 
-    await this.synClient.leaveWorkspaceSession(
-      this.workspaceStore.workspaceHash
-    );
+    // When another window of this agent has the workspace open it takes
+    // the session over: for the peers the agent never left
+    if (this._role === 'owner' && this._localWindows.size === 0) {
+      await this.synClient.leaveWorkspaceSession(
+        this.workspaceStore.workspaceHash
+      );
+    }
     this.unsubscribe();
     for (const interval of this.intervals) {
       clearInterval(interval);
@@ -1519,6 +1909,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     // hang leaveSession forever, and on timeout the frees are skipped —
     // a bounded leak beats a use-after-free.
     this._left = true;
+    this.closeWindows();
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
     const drained = await Promise.race([
       this._commitQueue.catch(() => {}).then(() => true),
@@ -1579,6 +1970,9 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     // agent's session link until the link delete propagates to us, and
     // must not re-add them
     this._recentlyLeft.set(encodeHashToBase64(participant), Date.now());
+    const limiterKey = 'agent:' + encodeHashToBase64(participant);
+    this._syncLimiters.get(limiterKey)?.cancel();
+    this._syncLimiters.delete(limiterKey);
     this._participants.update(p => {
       p.delete(participant);
       return p;

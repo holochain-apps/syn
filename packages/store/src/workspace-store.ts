@@ -411,6 +411,11 @@ export class WorkspaceStore<S, E> {
         ...defaultConfig().commitStrategy,
         ...config?.commitStrategy,
       },
+      syncRateLimit: {
+        ...defaultConfig().syncRateLimit,
+        ...config?.syncRateLimit,
+      },
+      windowCoordination: config?.windowCoordination as SynConfig['windowCoordination'],
     };
 
     const session = await SessionStore.joinSession(
