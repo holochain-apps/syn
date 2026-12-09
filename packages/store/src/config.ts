@@ -1,3 +1,5 @@
+import { WindowCoordination } from './window-coordination.js';
+
 export interface SynConfig {
   heartbeatInterval: number;
   /** Interval for polling the DHT for session participants. Also refreshes
@@ -26,6 +28,17 @@ export interface SynConfig {
    *  its leadership rank (possibly rank 0) indefinitely. */
   ghostSignalTimeout: number;
   commitStrategy: CommitStrategy;
+  /** Upper limit on the sync messages sent to one peer: `burst` in a row,
+   *  then one per `intervalMs`. Triggers above the limit collapse into one
+   *  later message. Bounds the traffic of any sync loop, including loops
+   *  kept alive by peers on older versions. */
+  syncRateLimit: { burst: number; intervalMs: number };
+  /** How the windows of one agent that have the same workspace open find
+   *  each other. Only one of them speaks the peer protocol (see
+   *  window-coordination.ts). Left undefined, the browser's Web Locks and
+   *  BroadcastChannel are used when available. `false` turns coordination
+   *  off: every window then runs a full session. */
+  windowCoordination?: WindowCoordination | false;
 }
 
 // Or both
@@ -46,6 +59,7 @@ export function defaultConfig(): SynConfig {
     viewSettlingWindow: 4 * 1000,
     commitStaggerWindow: 60 * 1000,
     ghostSignalTimeout: 5 * 60 * 1000,
+    syncRateLimit: { burst: 4, intervalMs: 250 },
     commitStrategy: {
       CommitEveryNDeltas: 30,
       CommitEveryNMs: 1000 * 10,
