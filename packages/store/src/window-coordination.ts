@@ -42,26 +42,32 @@ export function defaultWindowCoordination(): WindowCoordination | undefined {
 
 /**
  * Tries to take the lock without waiting. Resolves with a function that
- * releases it, or with undefined when another window holds it. A failing
- * lock manager counts as acquired: the session then behaves as it did
- * before window coordination existed.
+ * releases it, or with undefined when another window holds it or waits
+ * for it. The release function resolves once the lock is really free. A
+ * failing lock manager counts as acquired: the session then behaves as it
+ * did before window coordination existed.
  */
 export function tryAcquireLock(
   locks: LockManagerLike,
   name: string
-): Promise<(() => void) | undefined> {
+): Promise<(() => Promise<void>) | undefined> {
   return new Promise(resolve => {
-    locks
+    const held: Promise<unknown> = locks
       .request(name, { ifAvailable: true }, lock => {
         if (!lock) {
           resolve(undefined);
           return undefined;
         }
-        return new Promise<void>(release => resolve(release));
+        return new Promise<void>(release =>
+          resolve(async () => {
+            release();
+            await held;
+          })
+        );
       })
       .catch(error => {
         console.warn('syn: Web Locks unavailable, not coordinating windows:', error);
-        resolve(() => {});
+        resolve(async () => {});
       });
   });
 }
@@ -82,7 +88,8 @@ export type WindowMessage = { from: string; to?: string } & (
     }
   | { type: 'commit'; record: unknown }
   /** A follower asks the owner to commit on its behalf */
-  | { type: 'commit-request'; id: string; meta?: unknown }
+  /** `heads`: the state the commit must contain */
+  | { type: 'commit-request'; id: string; heads: string[]; meta?: unknown }
   /** The owner's answer to the commit-request `id` */
   | { type: 'commit-done'; id: string; error?: string }
   /** Sent by a window that just became the owner */

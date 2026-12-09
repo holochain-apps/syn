@@ -218,6 +218,7 @@ workspace and the agent. The other windows are followers:
   commit and resolves when that commit is done.
 - The windows keep each other current over a `BroadcastChannel`.
 - When the owner window leaves or closes, a follower becomes the owner.
+  The last window that leaves ends the session for the agent.
 
 `session.isOwner` tells which role a window has. Coordination needs
 `navigator.locks` and `BroadcastChannel` in a storage partition that the

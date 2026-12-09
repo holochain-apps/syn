@@ -53,7 +53,7 @@ interface WindowSetup {
   /** Names both the lock and the channel */
   name: string;
   /** Releases the lock; undefined when another window holds it */
-  release: (() => void) | undefined;
+  release: (() => Promise<void>) | undefined;
 }
 
 // Bounds for the buffer of remote changes whose dependencies haven't
@@ -300,7 +300,8 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     string,
     { lastSeen: number; syncStates: SyncStates }
   >();
-  private _releaseLock: (() => void) | undefined;
+  private _releaseLock: (() => Promise<void>) | undefined;
+  private _windows: WindowSetup | undefined;
   private _lockWait: AbortController | undefined;
   private _syncLimiters = new Map<string, CoalescingLimiter>();
   // Commits this follower asked the owner for, by request id
@@ -308,6 +309,13 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     string,
     { meta: unknown; resolve: () => void; reject: (error: Error) => void }
   >();
+  // Commit requests of followers whose changes this owner does not have yet
+  private _waitingCommitRequests: Array<{
+    from: string;
+    id: string;
+    heads: Automerge.Heads;
+    meta: unknown;
+  }> = [];
   // Changes made in the current tick, sent together in one ChangeNotice
   private _outgoing:
     | { state: Uint8Array[]; ephemeral: Uint8Array[] }
@@ -594,15 +602,18 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     }
 
     // Idempotent: a follower window finds the agent's session link in place
-    const participants = await synClient.joinWorkspaceSession(
+    let participants: AgentPubKey[];
+    let currentTip: EntryRecord<Commit> | undefined;
+    let currentState: Automerge.Doc<S>;
+    try {
+    participants = await synClient.joinWorkspaceSession(
       workspaceStore.workspaceHash
     );
 
-    const currentTip = await toPromise(workspaceStore.tip);
+    currentTip = await toPromise(workspaceStore.tip);
     // The session's live document must be a real Automerge doc; resolve it
     // directly (latestSnapshot serves materialized plain snapshots). The
     // session takes ownership: it is freed in leaveSession.
-    let currentState: Automerge.Doc<S>;
     if (currentTip) {
       currentState = (await workspaceStore.documentStore.resolveCommitState(
         currentTip
@@ -614,6 +625,12 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       currentState = stateFromDocument(
         documentRecord.entry
       ) as Automerge.Doc<S>;
+    }
+    } catch (error) {
+      // A lock kept after a failed join would leave the agent without an
+      // owner window: every later join would wait for it
+      await windows.release?.();
+      throw error;
     }
     const sessionStatus: SessionStatus = { code: 'ok', lastSave: currentTip ? new Date(currentTip.action.header.timestamp).toISOString() : '' };
 
@@ -1353,6 +1370,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
   private setupWindows(windows: WindowSetup) {
     const { coordination } = windows;
     if (!coordination) return;
+    this._windows = windows;
     this._releaseLock = windows.release;
     this._role = windows.release ? 'owner' : 'follower';
 
@@ -1377,11 +1395,14 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       // Granted when the owner window leaves or disappears
       const wait = new AbortController();
       this._lockWait = wait;
-      coordination.locks
+      const held: Promise<unknown> = coordination.locks
         .request(windows.name, { signal: wait.signal }, lock => {
           if (!lock || this._left) return undefined;
           return new Promise<void>(release => {
-            this._releaseLock = release;
+            this._releaseLock = async () => {
+              release();
+              await held;
+            };
             this.becomeOwner();
           });
         })
@@ -1418,6 +1439,9 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
 
   private forgetWindow(id: string) {
     this._localWindows.delete(id);
+    this._waitingCommitRequests = this._waitingCommitRequests.filter(
+      r => r.from !== id
+    );
     this._syncLimiters.get('window:' + id)?.cancel();
     this._syncLimiters.delete('window:' + id);
   }
@@ -1440,6 +1464,11 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         syncStates: freshSyncStates(),
       });
       this.requestWindowSync(message.from);
+      // It may be the owner, which holds the lock before it listens: a
+      // commit-request posted in between reached nobody
+      for (const [id, { meta }] of this._ownerCommits) {
+        this.postCommitRequest(id, meta);
+      }
     }
 
     switch (message.type) {
@@ -1465,22 +1494,21 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       case 'commit':
         this.handleNewCommit(message.record as Record);
         break;
-      case 'commit-request': {
+      case 'commit-request':
         if (this._role !== 'owner') break;
-        const to = message.from;
-        const id = message.id;
-        this.commitChanges(message.meta).then(
-          () => this.postToWindows({ type: 'commit-done', to, id }),
-          error =>
-            this.postToWindows({
-              type: 'commit-done',
-              to,
-              id,
-              error: (error as Error)?.message ?? String(error),
-            })
-        );
+        if (
+          !this._waitingCommitRequests.some(
+            r => r.from === message.from && r.id === message.id
+          )
+        ) {
+          this._waitingCommitRequests.push({
+            from: message.from,
+            id: message.id,
+            heads: message.heads,
+            meta: message.meta,
+          });
+        }
         break;
-      }
       case 'commit-done': {
         const pending = this._ownerCommits.get(message.id);
         if (!pending) break;
@@ -1495,10 +1523,50 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       case 'owner':
         // The previous owner may have gone before answering
         for (const [id, { meta }] of this._ownerCommits) {
-          this.postToWindows({ type: 'commit-request', id, meta });
+          this.postCommitRequest(id, meta);
         }
         break;
     }
+    this.runReadyCommitRequests();
+  }
+
+  // Commits for the followers whose changes have arrived. A request can
+  // overtake its changes (they travel in other messages, and some are only
+  // delivered by a sync exchange): committing then would leave them out.
+  private runReadyCommitRequests() {
+    if (this._role !== 'owner' || this._waitingCommitRequests.length === 0) {
+      return;
+    }
+    const state = get(this._state);
+    const waiting = this._waitingCommitRequests;
+    this._waitingCommitRequests = [];
+    for (const request of waiting) {
+      if (!this.headsInHistory(state, request.heads)) {
+        this._waitingCommitRequests.push(request);
+        this.requestWindowSync(request.from);
+        continue;
+      }
+      const { from: to, id } = request;
+      this.commitChanges(request.meta).then(
+        () => this.postToWindows({ type: 'commit-done', to, id }),
+        error =>
+          this.postToWindows({
+            type: 'commit-done',
+            to,
+            id,
+            error: (error as Error)?.message ?? String(error),
+          })
+      );
+    }
+  }
+
+  private postCommitRequest(id: string, meta: unknown): unknown {
+    return this.postToWindows({
+      type: 'commit-request',
+      id,
+      heads: Automerge.getHeads(get(this._state)),
+      meta,
+    });
   }
 
   // Two windows committing for one agent would fork the workspace: a
@@ -1515,7 +1583,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
         reject,
       });
       // e.g. a meta that structured clone can't copy
-      const error = this.postToWindows({ type: 'commit-request', id, meta });
+      const error = this.postCommitRequest(id, meta);
       if (error !== undefined) {
         this._ownerCommits.delete(id);
         reject(error);
@@ -1614,7 +1682,8 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       );
   }
 
-  private closeWindows() {
+  // Resolves once the lock, if this window held it, is free
+  private closeWindows(): Promise<void> {
     this.postToWindows({ type: 'bye' });
     try {
       this._channel?.close();
@@ -1631,8 +1700,9 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     }
     this._ownerCommits.clear();
     this._localWindows.clear();
-    this._releaseLock?.();
+    const released = this._releaseLock?.() ?? Promise.resolve();
     this._releaseLock = undefined;
+    return released;
   }
 
   // All commit attempts are funneled through a single promise chain: two
@@ -1958,13 +2028,6 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     }
     this.flushChanges();
 
-    // When another window of this agent has the workspace open it takes
-    // the session over: for the peers the agent never left
-    if (this._role === 'owner' && this._localWindows.size === 0) {
-      await this.synClient.leaveWorkspaceSession(
-        this.workspaceStore.workspaceHash
-      );
-    }
     this.unsubscribe();
     for (const interval of this.intervals) {
       clearInterval(interval);
@@ -1977,7 +2040,6 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     // hang leaveSession forever, and on timeout the frees are skipped —
     // a bounded leak beats a use-after-free.
     this._left = true;
-    this.closeWindows();
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
     const drained = await Promise.race([
       this._commitQueue.catch(() => {}).then(() => true),
@@ -1989,6 +2051,38 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
       }),
     ]);
     clearTimeout(drainTimer);
+    // After the drain: the other windows must hear about a commit that was
+    // in flight, or the next owner would commit on the older tip
+    const windows = this._windows;
+    await this.closeWindows();
+    let leaveError: unknown;
+    try {
+      if (windows?.coordination) {
+        // The lock is free only when no other window of this agent holds
+        // it or waits for it. Otherwise one of them owns the session now:
+        // for the peers the agent never left.
+        const release = await tryAcquireLock(
+          windows.coordination.locks,
+          windows.name
+        );
+        if (release) {
+          try {
+            await this.synClient.leaveWorkspaceSession(
+              this.workspaceStore.workspaceHash
+            );
+          } finally {
+            await release();
+          }
+        }
+      } else {
+        await this.synClient.leaveWorkspaceSession(
+          this.workspaceStore.workspaceHash
+        );
+      }
+    } catch (error) {
+      // Rethrown below, after the session's resources are released
+      leaveError = error;
+    }
     if (drained) {
       // The session is finished: release its live documents (wasm docs are
       // never GC-reclaimed, so join/leave cycles would otherwise accumulate
@@ -2011,6 +2105,7 @@ export class SessionStore<S, E> implements SliceStore<S, E> {
     }
     this._pendingRemoteChanges = [];
     this.onLeave();
+    if (leaveError !== undefined) throw leaveError;
   }
 
   private handleNewParticipant(participant: AgentPubKey) {

@@ -50,11 +50,14 @@ class FakeOrigin {
       const released = new Promise<void>(resolve => (release = resolve));
       this.held.set(name, { owner: win, release });
       const done = Promise.resolve(callback({ name }));
-      Promise.race([done, released]).finally(() => {
-        if (this.held.get(name)?.release === release) this.held.delete(name);
-        this.waiting.get(name)?.shift()?.();
-      });
-      return done;
+      // As in a browser: the request settles once the lock is free and the
+      // next waiting request has it
+      return Promise.race([done, released])
+        .finally(() => {
+          if (this.held.get(name)?.release === release) this.held.delete(name);
+          this.waiting.get(name)?.shift()?.();
+        })
+        .then(() => done);
     };
     return {
       request: (
@@ -68,6 +71,7 @@ class FakeOrigin {
           const queue = this.waiting.get(name) ?? [];
           this.waiting.set(name, queue);
           const start = () => resolve(grant(name, callback));
+          (start as any).win = win;
           queue.push(start);
           options.signal?.addEventListener('abort', () => {
             const at = queue.indexOf(start);
@@ -104,6 +108,16 @@ class FakeOrigin {
     };
   }
 
+  /** A window that waits for a lock disappears without any cleanup */
+  crashWaiting(win: FakeWindow) {
+    win.dead = true;
+    for (const queue of this.waiting.values()) {
+      for (const entry of [...queue]) {
+        if ((entry as any).win === win) queue.splice(queue.indexOf(entry), 1);
+      }
+    }
+  }
+
   /** The window disappears without running any cleanup */
   crash(win: FakeWindow) {
     win.dead = true;
@@ -123,6 +137,12 @@ class Net {
   commits: Array<{ win: FakeWindow; text: string }> = [];
   /** Whether a window's commit attempt hangs instead of failing */
   hangCommits = new Set<FakeWindow>();
+  /** How many of the next joins fail */
+  failJoins = 0;
+  /** Delay of a window's join zome call */
+  joinDelayMs = new Map<FakeWindow, number>();
+  /** Called with each window as soon as it exists, before it joins */
+  onWindow: ((win: FakeWindow) => void) | undefined;
   /** Signals stop flowing past this many, so a storm cannot hang the test */
   cap = 20000;
   total = 0;
@@ -178,6 +198,11 @@ class FakeWindow {
         net.send(win, recipients, message);
       },
       async joinWorkspaceSession() {
+        if (net.joinDelayMs.has(win)) await sleep(net.joinDelayMs.get(win)!);
+        if (net.failJoins > 0) {
+          net.failJoins -= 1;
+          throw new Error('join failed');
+        }
         const before = [...net.participants];
         if (!before.some(p => sameKey(p, win.agent))) {
           net.participants.push(win.agent);
@@ -220,6 +245,7 @@ class World {
 
   async open(agent: AgentPubKey, origin = new FakeOrigin(), coordinate = true) {
     const win = new FakeWindow(this.net, agent, origin);
+    this.net.onWindow?.(win);
     const base = this.base;
     const workspaceStore = {
       workspaceHash: this.workspaceHash,
@@ -445,4 +471,101 @@ test("a follower's pending commit moves to the new owner", async () => {
   assert.isTrue(a2.session.isOwner);
   assert.equal(world.net.commits.length, 2);
   assert.equal(world.net.commits[1].win, a2);
+}, 20000);
+
+test('a failed join does not keep the lock', async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  world.net.failJoins = 1;
+  const error = await world.open(alice, origin).catch(e => e);
+  assert.match(String(error), /join failed/);
+
+  const a1 = await world.open(alice, origin);
+  assert.isTrue(a1.session.isOwner);
+});
+
+test('a commit requested while the owner is still joining is not lost', async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  world.net.onWindow = win => {
+    world.net.onWindow = undefined;
+    world.net.joinDelayMs.set(win, 300);
+  };
+  const opening = world.open(alice, origin);
+  await sleep(20);
+  const a2 = await world.open(alice, origin);
+  assert.isFalse(a2.session.isOwner);
+
+  a2.type('f');
+  const commit = a2.session.commitChanges().catch(e => e);
+  const a1 = await opening;
+  const error = await commit;
+  assert.match(String(error), /no commits/);
+  assert.equal(world.net.commits[0].win, a1);
+}, 20000);
+
+test('when both windows leave at once, the agent leaves the session', async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  const a1 = await world.open(alice, origin);
+  const a2 = await world.open(alice, origin);
+  const b = await world.open(fakeAgent());
+  await sleep(300);
+  b.type('b');
+  await sleep(100);
+
+  await Promise.all([a1.session.leaveSession(), a2.session.leaveSession()]);
+  assert.equal(world.net.sent.LeaveSession ?? 0, 1);
+  assert.isFalse(world.net.participants.some(p => sameKey(p, alice)));
+}, 20000);
+
+test('the owner leaves the session when a follower window crashed', async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  const a1 = await world.open(alice, origin);
+  const a2 = await world.open(alice, origin);
+  await world.open(fakeAgent());
+  await sleep(300);
+
+  origin.crashWaiting(a2);
+  await a1.session.leaveSession();
+  assert.equal(world.net.sent.LeaveSession ?? 0, 1);
+}, 20000);
+
+test('a commit in flight when the owner leaves reaches the other window', async () => {
+  const world = new World();
+  const alice = fakeAgent();
+  const origin = new FakeOrigin();
+  const a1 = await world.open(alice, origin);
+  const a2 = await world.open(alice, origin);
+  // An active peer: the owner then does not commit as part of leaving
+  const b = await world.open(fakeAgent());
+  await sleep(200);
+  b.type('b');
+  await sleep(100);
+
+  // Stands in for the commit broadcast: it must still reach a2
+  const seen: string[] = [];
+  const channel = (a2.session as any)._channel;
+  const handle = channel.onmessage;
+  channel.onmessage = (event: any) => {
+    seen.push(event.data.type);
+    handle(event);
+  };
+  let finish!: () => void;
+  (a1.session as any)._commitQueue = new Promise<void>(resolve => (finish = resolve)).then(
+    () => (a1.session as any).postToWindows({ type: 'hello' })
+  );
+  const leaving = a1.session.leaveSession();
+  await sleep(100);
+  assert.isFalse(a2.session.isOwner, 'the lock is kept while the commit runs');
+  seen.length = 0;
+  finish();
+  await leaving;
+  await waitUntil(() => a2.session.isOwner, 'second window owns the session');
+  await waitUntil(() => seen.includes('hello'), 'the message of the commit arrived');
 }, 20000);
